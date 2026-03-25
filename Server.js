@@ -1,10 +1,18 @@
+require("dotenv").config();
+
 const express = require("express");
 const cors = require("cors");
 const { SerialPort, ReadlineParser } = require("serialport");
 
+const connectDB = require("./config/database");
+const Data = require("./models/waterdata");
+
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+// ================= CONNECT DB =================
+connectDB();
 
 // ================= STATE =================
 let latest = {
@@ -14,57 +22,28 @@ let latest = {
   lastUpdated: null,
 };
 
+let buffer = []; // store readings temporarily
+
 let serialStatus = {
   enabled: true,
   connected: false,
-  portPath: process.env.SERIAL_PORT || "COM10",
-  baudRate: Number(process.env.SERIAL_BAUD || 115200),
-  lastError: null,
-  lastDataAt: null,
+  portPath: process.env.SERIAL_PORT,
+  baudRate: Number(process.env.SERIAL_BAUD),
 };
 
-let port = null;
-let parser = null;
-let reconnectTimer = null;
+let port, parser;
 
-// 🔹 TEMP DATA MODE
+// ================= TEMP MODE =================
 let tempMode = false;
 let tempInterval = null;
 
 // ================= PARSER =================
 function parseSerialLine(line) {
-  const raw = String(line ?? "").trim();
-  if (!raw) return null;
-
-  // JSON support
-  if (raw.startsWith("{") && raw.endsWith("}")) {
-    try {
-      return JSON.parse(raw);
-    } catch {
-      return null;
-    }
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
   }
-
-  // key:value support
-  const out = {};
-  const regex = /([a-zA-Z_]+)\s*[:=]\s*(-?\d+(\.\d+)?)/g;
-  let match;
-
-  while ((match = regex.exec(raw)) !== null) {
-    const key = match[1].toLowerCase();
-    const value = Number(match[2]);
-    out[key] = value;
-  }
-
-  if (Object.keys(out).length === 0) return null;
-
-  return {
-    turbidity: out.turbidity ?? null,
-    flow: out.flow ?? out.flowrate ?? null,
-    tdsIn: out.tdsin ?? out.tds ?? null,
-    tdsOut: out.tdsout ?? null,
-    tankLevel: out.tanklevel ?? null,
-  };
 }
 
 // ================= FORMAT =================
@@ -75,28 +54,24 @@ function formatData(data) {
     data.turbidity != null ? `Turbidity: ${data.turbidity}` : null,
     data.flow != null ? `Flow Rate: ${data.flow}` : null,
     data.tdsIn != null ? `TDS In: ${data.tdsIn}` : null,
-    data.tdsOut != null ? `TDS Out: ${data.tdsOut}` : null,
-    data.tankLevel != null ? `Tank Level: ${data.tankLevel}` : null,
   ]
     .filter(Boolean)
     .join("\n");
 }
 
-// ================= TEMP DATA GENERATOR =================
+// ================= TEMP DATA =================
 function generateTempData() {
   return {
     turbidity: Number((Math.random() * 50).toFixed(2)),
     flow: Number((Math.random() * 3).toFixed(2)),
     tdsIn: Math.floor(300 + Math.random() * 300),
-    tdsOut: Math.floor(20 + Math.random() * 50),
-    tankLevel: Number((Math.random() * 5).toFixed(2)),
   };
 }
 
 function startTempMode() {
   if (tempMode) return;
 
-  console.log("⚠️ No incoming data → Starting TEMP DATA mode");
+  console.log("⚠️ Starting TEMP DATA mode");
 
   tempMode = true;
 
@@ -108,9 +83,11 @@ function startTempMode() {
     latest.formatted = formatData(temp);
     latest.lastUpdated = new Date().toISOString();
 
-    console.log("----------------------");
+    buffer.push(temp);
+
+    console.log("----- TEMP DATA -----");
     console.log(`Turbidity.value: ${temp.turbidity}`);
-    console.log(`TDS.value: ${temp.tdsOut}`);
+    console.log(`TDS.value: ${temp.tdsIn}`);
     console.log(`FlowRate.value: ${temp.flow}`);
     console.log("----------------------\n");
   }, 1000);
@@ -119,7 +96,7 @@ function startTempMode() {
 function stopTempMode() {
   if (!tempMode) return;
 
-  console.log("✅ Real serial data detected → Stopping TEMP DATA mode");
+  console.log("✅ Switching to LIVE DATA");
 
   clearInterval(tempInterval);
   tempInterval = null;
@@ -128,87 +105,49 @@ function stopTempMode() {
 
 // ================= SERIAL =================
 function startSerial() {
-  if (!serialStatus.enabled) return;
+  port = new SerialPort({
+    path: serialStatus.portPath,
+    baudRate: serialStatus.baudRate,
+  });
 
-  try {
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
+  parser = port.pipe(new ReadlineParser({ delimiter: "\n" }));
 
-    port = new SerialPort({
-      path: serialStatus.portPath,
-      baudRate: serialStatus.baudRate,
-      autoOpen: true,
-    });
+  parser.on("data", (line) => {
+    console.log("📩 Raw:", line);
 
-    port.on("open", () => {
-      serialStatus.connected = true;
-      console.log(`✅ Serial connected: ${serialStatus.portPath}`);
-    });
+    const parsed = parseSerialLine(line);
+    if (!parsed) return;
 
-    port.on("error", (err) => {
-      serialStatus.connected = false;
-      serialStatus.lastError = err.message;
-      console.error("❌ Serial error:", err.message);
-      scheduleReconnect();
-    });
+    stopTempMode();
 
-    parser = port.pipe(new ReadlineParser({ delimiter: "\n" }));
+    latest.raw = line.trim();
+    latest.parsed = parsed;
+    latest.formatted = formatData(parsed);
+    latest.lastUpdated = new Date().toISOString();
 
-    parser.on("data", (line) => {
-      console.log("📩 Raw Serial:", line);
+    buffer.push(parsed);
 
-      const parsed = parseSerialLine(line);
-      if (!parsed) return;
+    console.log("------ LIVE DATA ------");
+    console.log(`Turbidity.value: ${parsed.turbidity}`);
+    console.log(`TDS.value: ${parsed.tdsIn}`);
+    console.log(`FlowRate.value: ${parsed.flow}`);
+    console.log("-----------------------\n");
+  });
 
-      // stop temp mode when real data comes
-      stopTempMode();
+  port.on("open", () => {
+    serialStatus.connected = true;
+    console.log("✅ Serial connected");
+  });
 
-      latest.raw = line.trim();
-      latest.parsed = parsed;
-      latest.formatted = formatData(parsed);
-      latest.lastUpdated = new Date().toISOString();
-      serialStatus.lastDataAt = latest.lastUpdated;
-
-      // 🔥 VALUE LOGS
-      console.log("------ LIVE SENSOR VALUES ------");
-
-      if (parsed.turbidity != null) {
-        console.log(`Turbidity.value: ${parsed.turbidity}`);
-      }
-
-      if (parsed.tdsIn != null) {
-        console.log(`TDS.value: ${parsed.tdsIn}`);
-      }
-
-      if (parsed.flow != null) {
-        console.log(`FlowRate.value: ${parsed.flow}`);
-      }
-
-      console.log("--------------------------------\n");
-    });
-  } catch (err) {
+  port.on("error", (err) => {
     serialStatus.connected = false;
-    serialStatus.lastError = err.message;
-    console.error("❌ Init failed:", err.message);
-    scheduleReconnect();
-  }
-}
-
-function scheduleReconnect() {
-  if (reconnectTimer) return;
-
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    console.log("🔁 Reconnecting...");
-    startSerial();
-  }, 2000);
+    console.log("❌ Serial error:", err.message);
+  });
 }
 
 startSerial();
 
-// ================= TEMP MODE WATCHER =================
+// ================= TEMP WATCHER =================
 setInterval(() => {
   const now = Date.now();
   const last = latest.lastUpdated ? new Date(latest.lastUpdated).getTime() : 0;
@@ -218,45 +157,59 @@ setInterval(() => {
   }
 }, 2000);
 
+// ================= DB AGGREGATION =================
+function aggregateAndStore() {
+  if (buffer.length === 0) return;
+
+  const avg = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
+
+  const turbidityArr = buffer.map(d => d.turbidity || 0);
+  const flowArr = buffer.map(d => d.flow || 0);
+  const tdsArr = buffer.map(d => d.tdsIn || 0);
+
+  const doc = new Data({
+    avgTurbidity: avg(turbidityArr),
+    avgFlow: avg(flowArr),
+    avgTds: avg(tdsArr),
+    minTds: Math.min(...tdsArr),
+    maxTds: Math.max(...tdsArr),
+  });
+
+  doc.save()
+    .then(() => console.log("💾 Stored in DB"))
+    .catch(err => console.log("DB Error:", err.message));
+
+  buffer = [];
+}
+
+// ⏱ Store every 1 hour (change if needed)
+setInterval(aggregateAndStore, 3600000);
+
 // ================= ROUTES =================
 
 app.get("/", (req, res) => {
   res.json({
     message: "Server running",
     data: latest.parsed,
-    display: latest.formatted,
+    mode: tempMode ? "temporary" : "live",
   });
 });
 
 app.get("/serial", (req, res) => {
   res.json({
-    success: true,
-    raw: latest.raw,
     data: latest.parsed,
     display: latest.formatted,
     lastUpdated: latest.lastUpdated,
-    serial: serialStatus,
     mode: tempMode ? "temporary" : "live",
   });
 });
 
-app.get("/health", (req, res) => {
-  res.json({
-    ok: true,
-    serial: serialStatus,
-  });
-});
-
-app.get("/ports", async (req, res) => {
-  try {
-    const ports = await SerialPort.list();
-    res.json({ ports });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+app.get("/history", async (req, res) => {
+  const data = await Data.find().sort({ createdAt: -1 }).limit(50);
+  res.json(data);
 });
 
 // ================= START =================
-app.listen(5000, () => {
-  console.log("🚀 Server running on http://localhost:5000");
+app.listen(process.env.PORT, () => {
+  console.log(`🚀 Server running on http://localhost:${process.env.PORT}`);
 });
